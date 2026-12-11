@@ -60,15 +60,19 @@
     <h2>Lights</h2>
     <div id="list"><div class="small">No lights connected yet.</div></div>
     <button class="btn" id="add">+ Add a light</button>
+    <button class="btn" id="addall" style="background:none;color:#8d8d96;font-weight:400;font-size:15px">Light not listed? Show all Bluetooth devices</button>
     <button class="btn" id="reconnect" hidden>Reconnect saved lights</button>
   </section>
 
   <div id="msg"></div>
+  <div class="small" style="text-align:center">v2</div>
 
 <script>
+window.onerror = (m) => { const el = document.getElementById("msg"); if (el) { el.style.color = "#ff6b6b"; el.textContent = "Error: " + m; } };
+window.onunhandledrejection = (e) => window.onerror(e.reason && e.reason.message || String(e.reason));
 // ---------- protocols ----------
-const MARVA = { service: 0xff10, char: 0xff12 };
-const BJ = { service: 0xeea0, char: 0xee01 };
+const MARVA = { service: "0000ff10-0000-1000-8000-00805f9b34fb", char: "0000ff12-0000-1000-8000-00805f9b34fb" };
+const BJ = { service: "0000eea0-0000-1000-8000-00805f9b34fb", char: "0000ee01-0000-1000-8000-00805f9b34fb" };
 
 function crc16modbus(bytes) {
   let c = 0xffff;
@@ -162,24 +166,30 @@ async function reconnectOne(l) {
   try { await connect(l.device); } catch {}
 }
 
-add.onclick = async () => {
-  msg.textContent = "";
+const SVC = ["0000ff10-0000-1000-8000-00805f9b34fb", "0000eea0-0000-1000-8000-00805f9b34fb"];
+async function pick(showAll) {
+  msg.style.color = "#8d8d96";
   if (!navigator.bluetooth) {
+    msg.style.color = "#ff6b6b";
     msg.textContent = "This browser can't use Bluetooth. Open this page in the Bluefy app.";
     return;
   }
+  msg.textContent = "Searching for lights…";
   try {
-    const device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: "Smart Light" }, { namePrefix: "BJ_LED" }, { services: [MARVA.service] }, { services: [BJ.service] }],
-      optionalServices: [MARVA.service, BJ.service]
-    });
-    msg.textContent = "Connecting…";
+    const opts = showAll
+      ? { acceptAllDevices: true, optionalServices: SVC }
+      : { filters: [{ namePrefix: "Smart Light" }, { namePrefix: "BJ_LED" }], optionalServices: SVC };
+    const device = await navigator.bluetooth.requestDevice(opts);
+    msg.textContent = `Connecting to ${device.name || "light"}…`;
     await connect(device);
-    msg.textContent = "";
+    msg.textContent = `Connected to ${device.name || "light"}.`;
   } catch (e) {
-    msg.textContent = e.name === "NotFoundError" ? "" : e.message;
+    msg.style.color = "#ff6b6b";
+    msg.textContent = `${e.name}: ${e.message}`;
   }
-};
+}
+add.onclick = () => pick(false);
+addall.onclick = () => pick(true);
 
 // Browsers that remember permitted devices can reconnect without the picker.
 if (navigator.bluetooth?.getDevices) {
