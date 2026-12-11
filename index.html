@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111114">
+<title>Lights</title>
+<meta name="claude:search" content="A dark phone remote for Bluetooth LED lights. Connect several lights and set their colour, brightness and power together from colour swatches, a picker and a slider. Works in a browser with Web Bluetooth, like a smart-light app."><style>
+  :root { --c: #ff7828; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0 auto; min-height: 100vh; font-family: -apple-system, system-ui, sans-serif;
+    background: #111114; color: #f2f2f5; max-width: 480px;
+    padding: calc(env(safe-area-inset-top) + 20px) 20px calc(env(safe-area-inset-bottom) + 24px);
+    display: flex; flex-direction: column; gap: 22px;
+  }
+  header { display: flex; justify-content: space-between; align-items: center; }
+  h1 { font-size: 28px; margin: 0; }
+  #power { width: 64px; height: 64px; border-radius: 50%; border: none; font-size: 28px; color: #111;
+    background: var(--c); box-shadow: 0 0 32px var(--c); transition: .2s; }
+  #power.off { background: #2a2a30; color: #888; box-shadow: none; }
+  .glow { height: 110px; border-radius: 22px; background: var(--c); box-shadow: 0 0 60px var(--c); transition: .2s; }
+  body.is-off .glow { background: #222; box-shadow: none; }
+  section { background: #1b1b20; border-radius: 18px; padding: 16px; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: #8d8d96; margin: 0 0 12px; }
+  .swatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .swatches button { aspect-ratio: 1; border-radius: 50%; border: 3px solid transparent; }
+  .swatches button.sel { border-color: #fff; }
+  .custom { display: flex; align-items: center; gap: 12px; margin-top: 14px; color: #bbb; }
+  input[type=color] { width: 48px; height: 36px; border: none; background: none; padding: 0; }
+  input[type=range] { width: 100%; accent-color: var(--c); height: 32px; }
+  .light { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; font-size: 17px; }
+  .light + .light { border-top: 1px solid #2a2a30; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #555; margin-right: 8px; }
+  .dot.on { background: #3ddc84; }
+  .small { font-size: 13px; color: #8d8d96; }
+  .btn { width: 100%; padding: 14px; border-radius: 14px; border: none; font-size: 17px; font-weight: 600;
+    background: #2a2a30; color: #fff; margin-top: 10px; }
+  .x { background: none; border: none; color: #8d8d96; font-size: 20px; padding: 0 4px; }
+  #msg { text-align: center; color: #ff6b6b; font-size: 14px; min-height: 18px; }
+</style>
+</head>
+<body>
+  <header><h1>Lights</h1><button id="power" aria-label="Power">⏻</button></header>
+  <div class="glow"></div>
+
+  <section>
+    <h2>Colour</h2>
+    <div class="swatches" id="swatches"></div>
+    <label class="custom">Custom <input type="color" id="picker" value="#ff7828"></label>
+  </section>
+
+  <section>
+    <h2>Brightness <span id="bval"></span></h2>
+    <input type="range" id="bright" min="1" max="100" value="80">
+  </section>
+
+  <section>
+    <h2>Lights</h2>
+    <div id="list"><div class="small">No lights connected yet.</div></div>
+    <button class="btn" id="add">+ Add a light</button>
+    <button class="btn" id="reconnect" hidden>Reconnect saved lights</button>
+  </section>
+
+  <div id="msg"></div>
+
+<script>
+// ---------- protocols ----------
+const MARVA = { service: 0xff10, char: 0xff12 };
+const BJ = { service: 0xeea0, char: 0xee01 };
+
+function crc16modbus(bytes) {
+  let c = 0xffff;
+  for (const b of bytes) { c ^= b; for (let i = 0; i < 8; i++) c = c & 1 ? (c >> 1) ^ 0xa001 : c >> 1; }
+  return [c & 0xff, c >> 8];
+}
+function marva(cmd, ...args) {
+  const body = [0xa0, cmd, 3 + args.length, ...args];
+  return new Uint8Array([...body, ...crc16modbus(body)]);
+}
+
+const drivers = {
+  marva: {
+    async apply(ch, s) {
+      if (!s.on) return [marva(0x11, 0)];
+      return [marva(0x11, 1), marva(0x12, 1, 0xc2), marva(0x15, ...s.color, 0), marva(0x13, Math.max(1, s.brightness))];
+    }
+  },
+  bj: {
+    async apply(ch, s) {
+      if (!s.on) return [new Uint8Array([0x69, 0x96, 0x02, 0x01, 0x00])];
+      const k = Math.max(1, s.brightness) / 100;
+      const [r, g, b] = s.color.map(v => Math.round(v * k));
+      return [new Uint8Array([0x69, 0x96, 0x02, 0x01, 0x01]), new Uint8Array([0x69, 0x96, 0x05, 0x02, r, g, b])];
+    }
+  }
+};
+
+// ---------- state ----------
+const saved = JSON.parse(localStorage.getItem("lights-state") || "null");
+const state = saved || { on: true, color: [255, 120, 40], brightness: 80 };
+const lights = []; // {device, ch, type, enabled, busy}
+
+const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const rgb2hex = c => "#" + c.map(v => v.toString(16).padStart(2, "0")).join("");
+
+async function write(ch, data) {
+  if (ch.writeValueWithResponse && ch.properties.write) return ch.writeValueWithResponse(data);
+  if (ch.writeValueWithoutResponse) return ch.writeValueWithoutResponse(data);
+  return ch.writeValue(data);
+}
+
+async function applyTo(l) {
+  if (!l.enabled || !l.ch) return;
+  if (l.busy) { l.pending = true; return; }
+  l.busy = true;
+  try {
+    do {
+      l.pending = false;
+      for (const pkt of await drivers[l.type].apply(l.ch, state)) {
+        await write(l.ch, pkt);
+        await new Promise(r => setTimeout(r, 40));
+      }
+    } while (l.pending);
+  } catch (e) {
+    msg.textContent = `${l.device.name}: ${e.message}`;
+  } finally { l.busy = false; }
+}
+
+let timer;
+function update(patch, now) {
+  Object.assign(state, patch);
+  localStorage.setItem("lights-state", JSON.stringify(state));
+  render();
+  clearTimeout(timer);
+  timer = setTimeout(() => lights.forEach(applyTo), now ? 0 : 120);
+}
+
+// ---------- connecting ----------
+async function connect(device) {
+  const server = await device.gatt.connect();
+  let type, ch;
+  try {
+    ch = await (await server.getPrimaryService(MARVA.service)).getCharacteristic(MARVA.char); type = "marva";
+  } catch {
+    ch = await (await server.getPrimaryService(BJ.service)).getCharacteristic(BJ.char); type = "bj";
+  }
+  let l = lights.find(x => x.device.id === device.id);
+  if (!l) {
+    l = { device, enabled: true };
+    lights.push(l);
+    device.addEventListener("gattserverdisconnected", () => { l.ch = null; render(); setTimeout(() => reconnectOne(l), 2000); });
+  }
+  Object.assign(l, { ch, type });
+  render();
+  applyTo(l);
+}
+
+async function reconnectOne(l) {
+  if (l.ch || !l.enabled) return;
+  try { await connect(l.device); } catch {}
+}
+
+add.onclick = async () => {
+  msg.textContent = "";
+  if (!navigator.bluetooth) {
+    msg.textContent = "This browser can't use Bluetooth. Open this page in the Bluefy app.";
+    return;
+  }
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "Smart Light" }, { namePrefix: "BJ_LED" }, { services: [MARVA.service] }, { services: [BJ.service] }],
+      optionalServices: [MARVA.service, BJ.service]
+    });
+    msg.textContent = "Connecting…";
+    await connect(device);
+    msg.textContent = "";
+  } catch (e) {
+    msg.textContent = e.name === "NotFoundError" ? "" : e.message;
+  }
+};
+
+// Browsers that remember permitted devices can reconnect without the picker.
+if (navigator.bluetooth?.getDevices) {
+  reconnect.hidden = false;
+  reconnect.onclick = async () => {
+    const devices = await navigator.bluetooth.getDevices();
+    if (!devices.length) { msg.textContent = "No saved lights. Use “Add a light”."; return; }
+    for (const d of devices) { try { await connect(d); } catch (e) { msg.textContent = `${d.name}: ${e.message}`; } }
+  };
+}
+
+// ---------- UI ----------
+function render() {
+  const hex = rgb2hex(state.color);
+  document.documentElement.style.setProperty("--c", hex);
+  document.body.classList.toggle("is-off", !state.on);
+  power.classList.toggle("off", !state.on);
+  picker.value = hex;
+  bright.value = state.brightness;
+  bval.textContent = state.brightness + "%";
+  [...swatches.children].forEach(b => b.classList.toggle("sel", b.dataset.hex === hex));
+  if (!lights.length) return;
+  list.innerHTML = "";
+  lights.forEach((l, i) => {
+    const row = document.createElement("div");
+    row.className = "light";
+    row.innerHTML = `<span><span class="dot ${l.ch ? "on" : ""}"></span>${l.device.name || "Light"}
+        <span class="small">${l.type === "bj" ? "BJ LED" : "MarvaLight"}</span></span>
+      <span><input type="checkbox" ${l.enabled ? "checked" : ""} style="width:22px;height:22px">
+        <button class="x" title="Remove">×</button></span>`;
+    row.querySelector("input").onchange = e => { l.enabled = e.target.checked; applyTo(l); };
+    row.querySelector(".x").onclick = () => { l.enabled = false; l.device.gatt.disconnect(); lights.splice(i, 1); render(); };
+    list.appendChild(row);
+  });
+}
+
+const PRESETS = ["#ff0000","#ff7828","#ffd000","#00ff40","#00d0ff","#0030ff","#8a00ff","#ff00b0","#ffffff","#ffb070"];
+PRESETS.forEach(h => {
+  const b = document.createElement("button");
+  b.style.background = h; b.dataset.hex = h;
+  b.onclick = () => update({ color: hex2rgb(h), on: true }, true);
+  swatches.appendChild(b);
+});
+picker.oninput = e => update({ color: hex2rgb(e.target.value), on: true });
+bright.oninput = e => update({ brightness: +e.target.value, on: true });
+power.onclick = () => update({ on: !state.on }, true);
+render();
+</script>
+</body>
+</html>
